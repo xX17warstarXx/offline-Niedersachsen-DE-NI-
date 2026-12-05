@@ -8,18 +8,28 @@ permissions:
   contents: read
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       PYTHONUTF8: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record test environment
+        shell: bash
+        run: |
+          python3 --version
+          node --version
+          google-chrome --version
       - name: Run regional regression tests
         shell: bash
         run: |
           mkdir -p verification
           python3 -B -m unittest -v tools.test_build_region_de_ni 2>&1 | tee verification/regional-tests.log
       - name: Run CONTRIBUTING.md test command
+        id: upstream
         if: always()
         shell: bash
         run: |
@@ -34,17 +44,38 @@ jobs:
               raise SystemExit('No test modules found')
           raise SystemExit(subprocess.call(['python3', '-B', '-m', 'unittest', *modules]))
           PY
+      - name: Compare browser failure with unchanged upstream
+        if: always() && steps.upstream.outcome == 'failure'
+        shell: bash
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/lastbook-baseline" ffdcc26b3f352ce5d63de8c39fde8eb6849c6886
+          cd "$RUNNER_TEMP/lastbook-baseline"
+          python3 -B -m unittest -v app.tests.test_setup.SetupScreen.test_background_ask_keeps_keyboard_focus_in_a_real_browser 2>&1 | tee "$GITHUB_WORKSPACE/verification/baseline-browser.log"
       - name: Download and verify real map source
+        id: source
         if: always()
         shell: bash
         run: |
           mkdir -p verification
           df -h .
-          curl --fail --location --retry 3 --connect-timeout 30 --output niedersachsen-latest-free.gpkg.zip https://download.geofabrik.de/europe/germany/niedersachsen-latest-free.gpkg.zip
+          curl --fail --location --retry 2 --connect-timeout 30 --proto '=https' --proto-redir '=https' --output niedersachsen-latest-free.gpkg.zip.part --write-out 'HTTP %{http_code}\nFinal URL: %{url_effective}\nContent-Type: %{content_type}\nBytes: %{size_download}\n' https://download.geofabrik.de/europe/germany/niedersachsen/niedersachsen-latest-free.gpkg.zip | tee verification/download.log
+          python3 - <<'PY'
+          import pathlib, zipfile
+          path = pathlib.Path('niedersachsen-latest-free.gpkg.zip.part')
+          if not zipfile.is_zipfile(path):
+              raise SystemExit(f'Download is not a ZIP: {path.stat().st_size} bytes')
+          with zipfile.ZipFile(path) as archive:
+              members = [n for n in archive.namelist() if n.endswith('.gpkg')]
+              if len(members) != 1 or 'README' not in archive.namelist():
+                  raise SystemExit('Unexpected GeoPackage archive layout')
+              if archive.testzip() is not None:
+                  raise SystemExit('ZIP CRC check failed')
+          path.rename('niedersachsen-latest-free.gpkg.zip')
+          PY
           sha256sum niedersachsen-latest-free.gpkg.zip | tee verification/source-sha256.txt
           python3 -m zipfile -t niedersachsen-latest-free.gpkg.zip | tee verification/zip-check.log
       - name: Build and verify statewide offline map
-        if: always()
+        if: always() && steps.source.outcome == 'success'
         shell: bash
         run: |
           mkdir -p verification
@@ -52,7 +83,7 @@ jobs:
           cp verified-map/build.json verified-map/map-set.json verification/
       - name: Upload verification reports only
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: niedersachsen-verification
           path: verification/
