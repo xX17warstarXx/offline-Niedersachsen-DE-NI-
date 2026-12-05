@@ -115,10 +115,24 @@ jobs:
         shell: bash
         run: |
           python3 -B tools/de_ni_geonam.py references/Ortsverzeichnis.zip references/geonam-places.sqlite --acquisition-year 2026 | tee verification/geonam-import.json
+      - name: Upload verified official reference bundle independently
+        if: always() && steps.address_index.outcome == 'success' && steps.official_streets.outcome == 'success' && steps.geonam.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: DE-NI-verified-official-references
+          path: |
+            verified-address-geo/addresses/DE-NI.sqlite
+            references/geonam-places.sqlite
+            references/official-streets.csv
+            references/street-source.json
+            references/geonam-source.json
+            verification/address-report.json
+            verification/geonam-import.json
+          retention-days: 7
       - name: Restore previously verified map snapshot
         id: map_cache
         if: always()
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: niedersachsen-latest-free.gpkg.zip
           key: de-ni-261130-91dcedb746be555161fa3ff63457aac66c75d0afe5c004a8fdc95299563eac21
@@ -151,7 +165,7 @@ jobs:
           python3 -m zipfile -t niedersachsen-latest-free.gpkg.zip | tee verification/zip-check.log
       - name: Save verified map snapshot for subsequent runs
         if: always() && steps.source.outcome == 'success' && steps.map_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: niedersachsen-latest-free.gpkg.zip
           key: de-ni-261130-91dcedb746be555161fa3ff63457aac66c75d0afe5c004a8fdc95299563eac21

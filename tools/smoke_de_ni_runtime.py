@@ -17,7 +17,7 @@ def main():
     os.environ['LASTBOOK_DATA']=str(root)
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
     import server
-    from engine import address_search
+    from tools.verify_de_ni_addresses import verify_search
     geo=root/'derived'/'geo'
     assert server.HERE.resolve()==root, 'Wrong runtime data directory'
     checked={}
@@ -31,15 +31,9 @@ def main():
         assert any(r['name'].casefold()==city.casefold() for r in results), f'No place result for {city}'
         checked[city]={'tile_roads':len(tile['layers']['road']),'place_search':True}
     dbpath=geo/'addresses'/'DE-NI.sqlite'
-    if dbpath.exists():
-        with closing(sqlite3.connect(dbpath)) as db:
-            for city in checked:
-                row=db.execute("SELECT num,street,city,lat,lon FROM addr WHERE city=? AND street NOT GLOB '*[0-9]*' ORDER BY norm,num LIMIT 1",(city,)).fetchone()
-                assert row, f'No address fixture in {city}'
-                num,street,town,lat,lon=row
-                hits=address_search.find_addresses(f'{street} {num}, {town}',geo,near=(lat,lon))
-                assert any(abs(h['lat']-lat)<1e-6 and abs(h['lon']-lon)<1e-6 for h in hits), f'Address search failed in {city}'
-                checked[city]['real_address_search']=True
+    if not dbpath.exists():
+        raise ValueError('Address index is missing')
+    checked['address_search'] = verify_search(geo,{})
     # No actual house address is printed in the verification report.
     print(json.dumps(checked,ensure_ascii=False,indent=2))
 

@@ -35,6 +35,24 @@ class EnrichmentTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             e.build_addresses(archive,output)
 
+    def test_address_smoke_uses_geography_and_source_city_label(self):
+        from tools.verify_de_ni_addresses import verify_search
+        from tools.de_ni_enrich import norm
+        geo=self.root/'geo'
+        path=geo/'addresses'/'DE-NI.sqlite'
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript('CREATE TABLE addr(num TEXT,street TEXT,norm TEXT,city TEXT,state TEXT,zip TEXT,lat REAL,lon REAL,district TEXT); CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);')
+            db.execute("INSERT INTO meta VALUES ('norm','de-1')")
+            for town,lat,lon in [('Hannover, Landeshauptstadt',52.37,9.74),('Göttingen, Stadt',51.53,9.94)]:
+                db.executemany('INSERT INTO addr VALUES (?,?,?,?,?,?,?,?,?)',[
+                    ('12',street,norm(street),town,'DE-NI','',lat,lon,'')
+                    for street in ('Ahornweg','Birkenweg','Müllerstraße')])
+            db.commit()
+        result=verify_search(geo,{})
+        self.assertEqual(result['Hannover']['samples_passed'],3)
+        self.assertEqual(result['Göttingen']['samples_passed'],3)
+
     def test_poi_duplicate_report_does_not_delete(self):
         path = self.root/'places.sqlite'
         with closing(sqlite3.connect(path)) as db:
