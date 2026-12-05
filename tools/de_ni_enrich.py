@@ -135,7 +135,7 @@ def add_geonam(archive, path, year=2026):
 def poi_audit(path):
     """Report exact duplicates and possible nearby same-name facilities, without deleting evidence.
 
-    Unnamed generic labels, streets and settlements are not treated as facility identities.
+    Unnamed generic labels and streets are not treated as facility identities.
     0.0001-degree cells are only screening bins, not a proof of duplicate facilities.
     """
     with closing(sqlite3.connect(path)) as db:
@@ -182,6 +182,34 @@ class Boundaries:
             return '', ''
         key = keys.pop()
         return key, self.district_names.get(key, '')
+
+
+def annotate_places(path, boundaries):
+    """Add spatially checked municipality qualifiers, leaving ambiguous points unchanged."""
+    from shapely.geometry import Point
+    counts = Counter()
+    with closing(sqlite3.connect(path)) as db:
+        cursor = db.execute("SELECT id,lat,lon,detail FROM place WHERE source='OpenStreetMap' ORDER BY id")
+        while batch := cursor.fetchmany(10000):
+            updates = []
+            for rowid, lat, lon, detail in batch:
+                keys = boundaries.matches(Point(lon,lat))
+                if len(keys) != 1:
+                    counts['ambiguous_or_outside'] += 1
+                    continue
+                key = keys.pop()
+                municipality = boundaries.names[key]
+                district = boundaries.district_names.get(key[:5], '')
+                qualifier = ' · '.join(dict.fromkeys(x for x in (municipality,district,'Niedersachsen') if x))
+                updates.append((detail + ' · ' + qualifier, rowid))
+                counts['qualified'] += 1
+            db.executemany('UPDATE place SET detail=? WHERE id=?',updates)
+        db.execute("INSERT INTO place_fts(place_fts) VALUES ('rebuild')")
+        db.execute("INSERT INTO place_fts(place_fts,rank) VALUES ('integrity-check',1)")
+        if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+            raise ValueError('Qualified place database integrity failed')
+        db.commit()
+    return dict(counts)
 
 
 def unpack(blob):
@@ -306,6 +334,8 @@ def main():
     boundaries = Boundaries(args.boundaries) if args.boundaries else None
     if boundaries:
         report['coverage'], mapped = coverage(geo/'national.sqlite', boundaries)
+        report['municipality_qualifiers'] = annotate_places(geo/'places.sqlite', boundaries)
+        report['boundaries_sha256'] = digest(args.boundaries)
         if args.streets:
             report['official_street_comparison'] = official_streets(args.streets,mapped,args.ags_column,args.street_column,args.street_encoding,args.street_delimiter)
     if args.addresses:
