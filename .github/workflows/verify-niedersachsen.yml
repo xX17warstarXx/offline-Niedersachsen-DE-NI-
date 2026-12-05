@@ -4,12 +4,15 @@ on:
     branches:
       - verify/niedersachsen-real-data
   workflow_dispatch:
+concurrency:
+  group: verify-niedersachsen-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       PYTHONUTF8: '0'
     steps:
@@ -27,7 +30,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p verification
-          python3 -B -m unittest -v tools.test_build_region_de_ni 2>&1 | tee verification/regional-tests.log
+          python3 -B -m unittest -v tools.test_build_region_de_ni tools.test_de_ni_enrich 2>&1 | tee verification/regional-tests.log
       - name: Run CONTRIBUTING.md test command
         id: upstream
         if: always()
@@ -51,6 +54,50 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/lastbook-baseline" ffdcc26b3f352ce5d63de8c39fde8eb6849c6886
           cd "$RUNNER_TEMP/lastbook-baseline"
           python3 -B -m unittest -v app.tests.test_setup.SetupScreen.test_background_ask_keeps_keyboard_focus_in_a_real_browser 2>&1 | tee "$GITHUB_WORKSPACE/verification/baseline-browser.log"
+      - name: Install build-only geographic audit dependencies
+        id: geo_deps
+        if: always()
+        shell: bash
+        run: |
+          python3 -m pip install --break-system-packages 'geopandas>=1.0,<2' 'shapely>=2.0,<3' 'pyogrio>=0.10,<1'
+          python3 -m pip freeze | tee verification/audit-dependencies.txt
+      - name: Download official municipality boundaries
+        id: boundaries
+        if: always() && steps.geo_deps.outcome == 'success'
+        shell: bash
+        run: |
+          mkdir -p references
+          curl --fail --location --retry 2 -o references/vg250.zip https://daten.gdz.bkg.bund.de/produkte/vg/vg250_ebenen_0101/2026/vg250_01-01.utm32s.gpkg.ebenen.zip
+          sha256sum references/vg250.zip | tee verification/boundary-archive-sha256.txt
+          python3 - <<'PY'
+          import zipfile, shutil
+          from pathlib import Path
+          with zipfile.ZipFile('references/vg250.zip') as z:
+              members=[n for n in z.namelist() if n.lower().endswith('.gpkg')]
+              if len(members)!=1 or z.testzip() is not None: raise ValueError('Unexpected BKG archive')
+              with z.open(members[0]) as src, open('references/vg250.gpkg','wb') as dst: shutil.copyfileobj(src,dst)
+          PY
+      - name: Download ALKIS building-derived addresses
+        id: addresses
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p references
+          curl --fail --location --retry 2 --output references/ni_alkis_addresses.csv.zip https://data.openaddresses.io/cache/uploads/jeffdefacto/2026-08-04-e51tq/ni_alkis_addresses.csv.zip
+          python3 -m zipfile -t references/ni_alkis_addresses.csv.zip
+          sha256sum references/ni_alkis_addresses.csv.zip | tee verification/address-archive-sha256.txt
+      - name: Download and identify official street register
+        id: official_streets
+        if: always()
+        shell: bash
+        run: |
+          python3 -B tools/fetch_de_ni_references.py streets references 2>&1 | tee verification/official-streets-fetch.log
+      - name: Download official GeoNam
+        id: geonam
+        if: always()
+        shell: bash
+        run: |
+          python3 -B tools/fetch_de_ni_references.py geonam references 2>&1 | tee verification/geonam-fetch.log
       - name: Download and verify real map source
         id: source
         if: always()
@@ -58,7 +105,7 @@ jobs:
         run: |
           mkdir -p verification
           df -h .
-          curl --fail --location --retry 2 --connect-timeout 30 --proto '=https' --proto-redir '=https' --output niedersachsen-latest-free.gpkg.zip.part --write-out 'HTTP %{http_code}\nFinal URL: %{url_effective}\nContent-Type: %{content_type}\nBytes: %{size_download}\n' https://download.geofabrik.de/europe/germany/niedersachsen/niedersachsen-latest-free.gpkg.zip | tee verification/download.log
+          curl --fail --location --retry 2 --connect-timeout 30 --proto '=https' --proto-redir '=https' --output niedersachsen-latest-free.gpkg.zip.part --write-out 'HTTP %{http_code}\nFinal URL: %{url_effective}\nContent-Type: %{content_type}\nBytes: %{size_download}\n' https://download.geofabrik.de/europe/germany/niedersachsen/niedersachsen-261130-free.gpkg.zip | tee verification/download.log
           python3 - <<'PY'
           import pathlib, zipfile
           path = pathlib.Path('niedersachsen-latest-free.gpkg.zip.part')
@@ -75,12 +122,44 @@ jobs:
           sha256sum niedersachsen-latest-free.gpkg.zip | tee verification/source-sha256.txt
           python3 -m zipfile -t niedersachsen-latest-free.gpkg.zip | tee verification/zip-check.log
       - name: Build and verify statewide offline map
+        id: build
         if: always() && steps.source.outcome == 'success'
         shell: bash
         run: |
           mkdir -p verification
           python3 -B tools/build_region_de_ni.py niedersachsen-latest-free.gpkg.zip --out verified-map 2>&1 | tee verification/real-build.log
           cp verified-map/build.json verified-map/map-set.json verification/
+      - name: Enrich map and audit coverage
+        id: enrich
+        if: always() && steps.build.outcome == 'success' && steps.boundaries.outcome == 'success' && steps.addresses.outcome == 'success'
+        shell: bash
+        run: |
+          args=(--addresses references/ni_alkis_addresses.csv.zip --boundaries references/vg250.gpkg)
+          if [[ '${{ steps.official_streets.outcome }}' == 'success' ]]; then
+            args+=(--streets references/official-streets.csv --ags-column AGS --street-column street)
+          fi
+          if [[ '${{ steps.geonam.outcome }}' == 'success' ]]; then
+            args+=(--geonam references/Ortsverzeichnis.zip)
+          fi
+          python3 -B tools/de_ni_enrich.py verified-map "${args[@]}" 2>&1 | tee verification/enrichment.log
+          cp verified-map/build.json verified-map/map-set.json verified-map/enrichment.json verified-map/DATA-LICENCES.txt verification/
+          for f in references/street-source.json references/geonam-source.json; do
+            if [[ -f "$f" ]]; then cp "$f" verification/; fi
+          done
+      - name: Exercise actual map and address runtime
+        id: runtime
+        if: always() && steps.enrich.outcome == 'success'
+        shell: bash
+        run: |
+          python3 -B tools/smoke_de_ni_runtime.py verified-map 2>&1 | tee verification/runtime.log
+      - name: Upload candidate offline map
+        if: always() && steps.enrich.outcome == 'success' && steps.runtime.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: Lastbook-DE-NI-candidate
+          path: verified-map/
+          compression-level: 6
+          retention-days: 7
       - name: Upload verification reports only
         if: always()
         uses: actions/upload-artifact@v6
