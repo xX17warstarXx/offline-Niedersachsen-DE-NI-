@@ -1,0 +1,21 @@
+name: Offline DE-NI library preservation regression
+on:
+  push:
+    branches:
+      - verify/niedersachsen-library-isolation
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 8f03c66d3083d48f893f1f4c5908be775968168c
+          persist-credentials: false
+      - name: Run offline regional fixtures on exact PR revision
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          python3 -B -m unittest -v tools.test_build_region_de_ni tools.test_de_ni_enrich tools.test_fetch_de_ni_references
