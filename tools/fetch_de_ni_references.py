@@ -71,6 +71,28 @@ def field_key(value):
     return re.sub(r'[^a-z0-9]','',value)
 
 
+def municipal_key(county, municipality, valid_keys):
+    """Resolve the actual LGLN county/municipality fields against known BKG AGS.
+
+    Accept full AGS or district and municipality components, preserving zeros.
+    No name-only match or guessed municipality is allowed.
+    """
+    county, municipality = county.strip(), municipality.strip()
+    if not (county.isascii() and municipality.isascii() and county.isdigit() and municipality.isdigit()):
+        raise ValueError(f'Invalid county/municipality codes: {county!r}, {municipality!r}')
+    matches = set()
+    for key in valid_keys:
+        if not (key.startswith('03') and len(key)==8):
+            continue
+        county_matches = county in (key[:5], key[2:5], str(int(key[2:5])))
+        municipality_matches = municipality in (key, key[2:], key[-3:], str(int(key[-3:])))
+        if county_matches and municipality_matches:
+            matches.add(key)
+    if len(matches) != 1:
+        raise ValueError(f'No unique BKG AGS for LGLN codes {county!r}, {municipality!r}: {sorted(matches)}')
+    return matches.pop()
+
+
 def prepare_streets(folder):
     document = json_get(STAC)
     features = document.get('features', [])
@@ -91,21 +113,39 @@ def prepare_streets(folder):
     (folder/'street-source.json').write_text(json.dumps(meta,indent=2,ensure_ascii=False),encoding='utf-8')
     fields, rows, encoding, delimiter = read_csv_asset(folder/'official-streets.raw')
     print('Official CSV header:', fields, 'encoding:',encoding,'delimiter:',repr(delimiter))
-    names = {field_key(k):k for k in fields}
-    street_candidates = [names[k] for k in ('strassenname','strassenbezeichnung','strasse','name') if k in names]
-    if len(street_candidates)!=1:
-        raise ValueError('Street name column not unambiguous: ' + repr(street_candidates))
-    street = street_candidates[0]
-    # Recognize the full municipality code by its schema and values, not by arbitrary numeric columns.
-    ags_candidates = [names[k] for k in ('ags','amtlichergemeindeschluessel','gemeindeschluessel','gemeindekennziffer','gemeindekennzeichen') if k in names]
-    full = [k for k in ags_candidates if all(re.fullmatch(r'03\d{6}',(r[k] or '').strip()) for r in rows)]
-    if len(full)!=1:
-        raise ValueError('Official AGS field is absent or not a full eight-digit code; inspect header before comparing')
+    required = {'landkreis','lkr_schl','gemeinde','gem_schl','lagebez','lagebez_schl'}
+    if not required <= set(fields):
+        raise ValueError(f'Official CSV schema changed: {fields}')
+    # Use the already downloaded BKG register as independent validation.
+    from de_ni_enrich import Boundaries
+    boundaries = Boundaries(folder/'vg250.gpkg')
+    cache, unresolved, resolved = {}, {}, []
+    for row in rows:
+        key = (row['lkr_schl'].strip(),row['gem_schl'].strip())
+        if key not in cache:
+            try:
+                cache[key] = municipal_key(*key,boundaries.keys)
+            except ValueError as exc:
+                cache[key] = None
+                unresolved[key] = {'county':row['landkreis'],'municipality':row['gemeinde'],'reason':str(exc),'rows':0}
+        if cache[key] is None:
+            unresolved[key]['rows'] += 1
+        elif row['lagebez'].strip():
+            resolved.append((cache[key],row['lagebez'].strip()))
+        else:
+            raise ValueError(f'Empty LGLN street name for {key}')
+    meta.update({'source_rows':len(rows),'resolved_rows':len(resolved),
+                 'unresolved_municipalities':[dict(v,codes=list(k)) for k,v in sorted(unresolved.items())]})
+    (folder/'street-source.json').write_text(json.dumps(meta,indent=2,ensure_ascii=False),encoding='utf-8')
+    print('Official street resolution:',len(resolved),'of',len(rows),'rows;',len(unresolved),'unresolved municipality keys')
+    if unresolved:
+        print('Unresolved municipal keys:',list(unresolved.items())[:20])
+        raise ValueError('Unresolved LGLN municipality codes; no incomplete comparison published')
     with (folder/'official-streets.csv').open('w',encoding='utf-8',newline='') as out:
         writer=csv.writer(out,delimiter=';')
         writer.writerow(['AGS','street'])
-        writer.writerows((r[full[0]].strip(),r[street].strip()) for r in rows)
-    print('Prepared official street records:',len(rows))
+        writer.writerows(resolved)
+    print('Prepared official street records:',len(resolved))
 
 
 def prepare_geonam(folder):
@@ -118,7 +158,12 @@ def prepare_geonam(folder):
     if len(matches)!=1:
         raise ValueError('Cannot identify the official LGLN GeoNam item unambiguously')
     item=matches[0]
-    meta=download(ARCGIS+'content/items/'+item['id']+'/data',folder/'Ortsverzeichnis.zip')
+    details=json_get(ARCGIS+'content/items/'+item['id']+'?f=json')
+    target=details.get('url') or item.get('url')
+    if details.get('type')!='Document Link' or not target:
+        raise ValueError('Expected official ArcGIS document link with a URL')
+    print('Official GeoNam document URL:',target)
+    meta=download(target,folder/'Ortsverzeichnis.zip')
     with zipfile.ZipFile(folder/'Ortsverzeichnis.zip') as archive:
         if archive.namelist().count('GeoNam.txt')!=1 or archive.testzip() is not None:
             raise ValueError('Unexpected GeoNam archive')
