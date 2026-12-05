@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import sqlite3
 import unicodedata
 import zipfile
@@ -316,7 +317,10 @@ def manifest(root, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('map', type=Path, help='fresh staged map directory, not an installed map')
-    parser.add_argument('--addresses', type=Path)
+    address_input = parser.add_mutually_exclusive_group()
+    address_input.add_argument('--addresses', type=Path)
+    address_input.add_argument('--prebuilt-addresses', type=Path, help='verified address SQLite from this run')
+    parser.add_argument('--address-report', type=Path)
     parser.add_argument('--geonam', type=Path)
     parser.add_argument('--boundaries', type=Path, help='unpacked BKG VG250 GeoPackage')
     parser.add_argument('--streets', type=Path, help='official street CSV, explicit field names required')
@@ -330,6 +334,8 @@ def main():
         raise FileExistsError('Refusing to enrich twice')
     if args.streets and not (args.boundaries and args.ags_column and args.street_column):
         parser.error('--streets requires --boundaries, --ags-column and --street-column')
+    if args.prebuilt_addresses and not args.address_report:
+        parser.error('--prebuilt-addresses requires --address-report')
     report = {}
     boundaries = Boundaries(args.boundaries) if args.boundaries else None
     if boundaries:
@@ -338,9 +344,26 @@ def main():
         report['boundaries_sha256'] = digest(args.boundaries)
         if args.streets:
             report['official_street_comparison'] = official_streets(args.streets,mapped,args.ags_column,args.street_column,args.street_encoding,args.street_delimiter)
+            street_meta = args.streets.with_name('street-source.json')
+            if street_meta.exists():
+                report['official_street_comparison']['source_accounting'] = json.loads(street_meta.read_text(encoding='utf-8'))
     if args.addresses:
         report['addresses'] = build_addresses(args.addresses, geo/'addresses'/'DE-NI.sqlite',
                                               boundaries.district if boundaries else None)
+    if args.prebuilt_addresses:
+        report['addresses'] = json.loads(args.address_report.read_text(encoding='utf-8'))
+        with closing(sqlite3.connect(args.prebuilt_addresses.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+            if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+                raise ValueError('Prebuilt address database integrity failed')
+            if db.execute('SELECT count(*) FROM addr').fetchone()[0] != report['addresses']['counts']['indexed']:
+                raise ValueError('Prebuilt address count mismatch')
+        destination = geo/'addresses'/'DE-NI.sqlite'
+        if destination.exists():
+            raise FileExistsError(destination)
+        destination.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copyfile(args.prebuilt_addresses,destination)
+        if digest(destination) != report['addresses']['database_sha256']:
+            raise ValueError('Prebuilt address database checksum mismatch')
     if args.geonam:
         report['geonam'] = add_geonam(args.geonam, geo/'places.sqlite')
     report['poi_duplicate_screen'] = poi_audit(geo/'places.sqlite')

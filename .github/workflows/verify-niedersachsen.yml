@@ -104,6 +104,24 @@ jobs:
         shell: bash
         run: |
           python3 -B tools/fetch_de_ni_references.py geonam references 2>&1 | tee verification/geonam-fetch.log
+      - name: Build and verify actual address index independently
+        id: address_index
+        if: always() && steps.boundaries.outcome == 'success' && steps.addresses.outcome == 'success'
+        shell: bash
+        run: |
+          python3 -B tools/verify_de_ni_addresses.py references verified-address-geo verification/address-report.json 2>&1 | tee verification/address-build.log
+      - name: Verify actual GeoNam import independently
+        if: always() && steps.geonam.outcome == 'success'
+        shell: bash
+        run: |
+          python3 -B tools/de_ni_geonam.py references/Ortsverzeichnis.zip references/geonam-places.sqlite --acquisition-year 2026 | tee verification/geonam-import.json
+      - name: Restore previously verified map snapshot
+        id: map_cache
+        if: always()
+        uses: actions/cache/restore@v4
+        with:
+          path: niedersachsen-latest-free.gpkg.zip
+          key: de-ni-261130-91dcedb746be555161fa3ff63457aac66c75d0afe5c004a8fdc95299563eac21
       - name: Download and verify real map source
         id: source
         if: always()
@@ -111,22 +129,32 @@ jobs:
         run: |
           mkdir -p verification
           df -h .
-          curl --fail --location --retry 5 --retry-connrefused --retry-all-errors --retry-max-time 300 --connect-timeout 30 --proto '=https' --proto-redir '=https' --output niedersachsen-latest-free.gpkg.zip.part --write-out 'HTTP %{http_code}\nFinal URL: %{url_effective}\nContent-Type: %{content_type}\nBytes: %{size_download}\n' https://download.geofabrik.de/europe/germany/niedersachsen/niedersachsen-latest-free.gpkg.zip | tee verification/download.log
-          python3 - <<'PY'
-          import pathlib, zipfile
-          path = pathlib.Path('niedersachsen-latest-free.gpkg.zip.part')
-          if not zipfile.is_zipfile(path):
-              raise SystemExit(f'Download is not a ZIP: {path.stat().st_size} bytes')
-          with zipfile.ZipFile(path) as archive:
-              members = [n for n in archive.namelist() if n.endswith('.gpkg')]
-              if len(members) != 1 or 'README' not in archive.namelist():
-                  raise SystemExit('Unexpected GeoPackage archive layout')
-              if archive.testzip() is not None:
-                  raise SystemExit('ZIP CRC check failed')
-          path.rename('niedersachsen-latest-free.gpkg.zip')
-          PY
+          expected=91dcedb746be555161fa3ff63457aac66c75d0afe5c004a8fdc95299563eac21
+          if [[ ! -f niedersachsen-latest-free.gpkg.zip ]]; then
+            # One bounded attempt sequence per official URL. No unverified mirror.
+            for url in \
+              https://download.geofabrik.de/europe/germany/niedersachsen/niedersachsen-261130-free.gpkg.zip \
+              https://download.geofabrik.de/europe/germany/niedersachsen/niedersachsen-latest-free.gpkg.zip; do
+              rm -f niedersachsen-latest-free.gpkg.zip.part
+              if curl --fail --location --retry 2 --retry-connrefused --retry-all-errors --retry-max-time 120 --connect-timeout 30 --max-time 1800 --proto '=https' --proto-redir '=https' --output niedersachsen-latest-free.gpkg.zip.part --write-out 'HTTP %{http_code}\nFinal URL: %{url_effective}\nContent-Type: %{content_type}\nBytes: %{size_download}\n' "$url" | tee -a verification/download.log; then
+                if printf '%s  %s\n' "$expected" niedersachsen-latest-free.gpkg.zip.part | sha256sum -c -; then
+                  mv niedersachsen-latest-free.gpkg.zip.part niedersachsen-latest-free.gpkg.zip
+                  break
+                fi
+                echo "Not the previously verified 2026-11-30 snapshot" | tee -a verification/download.log
+              fi
+            done
+          fi
+          test -f niedersachsen-latest-free.gpkg.zip || { echo 'Verified snapshot unavailable from Geofabrik; independent source checks are retained'; exit 7; }
+          printf '%s  %s\n' "$expected" niedersachsen-latest-free.gpkg.zip | sha256sum -c -
           sha256sum niedersachsen-latest-free.gpkg.zip | tee verification/source-sha256.txt
           python3 -m zipfile -t niedersachsen-latest-free.gpkg.zip | tee verification/zip-check.log
+      - name: Save verified map snapshot for subsequent runs
+        if: always() && steps.source.outcome == 'success' && steps.map_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: niedersachsen-latest-free.gpkg.zip
+          key: de-ni-261130-91dcedb746be555161fa3ff63457aac66c75d0afe5c004a8fdc95299563eac21
       - name: Build and verify statewide offline map
         id: build
         if: always() && steps.source.outcome == 'success'
@@ -137,10 +165,10 @@ jobs:
           cp verified-map/build.json verified-map/map-set.json verification/
       - name: Enrich map and audit coverage
         id: enrich
-        if: always() && steps.build.outcome == 'success' && steps.boundaries.outcome == 'success' && steps.addresses.outcome == 'success'
+        if: always() && steps.build.outcome == 'success' && steps.address_index.outcome == 'success' && steps.official_streets.outcome == 'success' && steps.geonam.outcome == 'success'
         shell: bash
         run: |
-          args=(--addresses references/ni_alkis_addresses.csv.zip --boundaries references/vg250.gpkg)
+          args=(--prebuilt-addresses verified-address-geo/addresses/DE-NI.sqlite --address-report verification/address-report.json --boundaries references/vg250.gpkg)
           if [[ '${{ steps.official_streets.outcome }}' == 'success' ]]; then
             args+=(--streets references/official-streets.csv --ags-column AGS --street-column street)
           fi
@@ -159,7 +187,7 @@ jobs:
         run: |
           python3 -B tools/smoke_de_ni_runtime.py verified-map 2>&1 | tee verification/runtime.log
       - name: Upload candidate offline map
-        if: always() && steps.enrich.outcome == 'success' && steps.runtime.outcome == 'success'
+        if: success() && steps.enrich.outcome == 'success' && steps.runtime.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
           name: Lastbook-DE-NI-candidate

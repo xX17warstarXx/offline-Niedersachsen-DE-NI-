@@ -93,6 +93,17 @@ def municipal_key(county, municipality, valid_keys):
     return matches.pop()
 
 
+def officially_unassigned(row):
+    """Only recognize LGLN's explicitly unassigned pseudo-municipalities.
+
+    A real municipality missing from the boundary data remains a hard error.
+    """
+    county, municipality = row['lkr_schl'].strip(), row['gem_schl'].strip()
+    return (county in {'03399','03499'} and re.fullmatch(county+r'\d{3}',municipality) is not None
+            and row['landkreis'].strip() == 'Zugehörigkeit ungeklärt'
+            and row['gemeinde'].strip() == 'Zugehörigkeit ungeklärt')
+
+
 def prepare_streets(folder):
     document = json_get(STAC)
     features = document.get('features', [])
@@ -119,8 +130,11 @@ def prepare_streets(folder):
     # Use the already downloaded BKG register as independent validation.
     from de_ni_enrich import Boundaries
     boundaries = Boundaries(folder/'vg250.gpkg')
-    cache, unresolved, resolved = {}, {}, []
+    cache, unresolved, resolved, unassigned = {}, {}, [], []
     for row in rows:
+        if officially_unassigned(row):
+            unassigned.append({field: row[field] for field in sorted(required)})
+            continue
         key = (row['lkr_schl'].strip(),row['gem_schl'].strip())
         if key not in cache:
             try:
@@ -135,12 +149,15 @@ def prepare_streets(folder):
         else:
             raise ValueError(f'Empty LGLN street name for {key}')
     meta.update({'source_rows':len(rows),'resolved_rows':len(resolved),
+                 'officially_unassigned_rows':unassigned,
                  'unresolved_municipalities':[dict(v,codes=list(k)) for k,v in sorted(unresolved.items())]})
     (folder/'street-source.json').write_text(json.dumps(meta,indent=2,ensure_ascii=False),encoding='utf-8')
-    print('Official street resolution:',len(resolved),'of',len(rows),'rows;',len(unresolved),'unresolved municipality keys')
+    print('Official street resolution:',len(resolved),'of',len(rows),'rows;',len(unassigned),'officially unassigned rows;',len(unresolved),'unresolved municipality keys')
     if unresolved:
         print('Unresolved municipal keys:',list(unresolved.items())[:20])
         raise ValueError('Unresolved LGLN municipality codes; no incomplete comparison published')
+    if len(resolved)+len(unassigned)!=len(rows):
+        raise ValueError('Street source accounting mismatch')
     with (folder/'official-streets.csv').open('w',encoding='utf-8',newline='') as out:
         writer=csv.writer(out,delimiter=';')
         writer.writerow(['AGS','street'])
